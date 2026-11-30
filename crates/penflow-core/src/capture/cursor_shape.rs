@@ -48,8 +48,8 @@ pub struct CursorShape {
     pub kind: ShapeKind,
     pub width: u32,
     pub height: u32,
-    /// Hot-spot offset into the bitmap (`info.HotSpot`). Caller subtracts
-    /// these from the cursor screen position to find the bitmap's top-left.
+    /// Informational hot-spot offset into the bitmap (`info.HotSpot`). DXGI
+    /// pointer positions already locate the bitmap's top-left; do not subtract it.
     pub hot_x: i32,
     pub hot_y: i32,
     /// Tightly-packed BGRA (B, G, R, A) bytes, premultiplied alpha.
