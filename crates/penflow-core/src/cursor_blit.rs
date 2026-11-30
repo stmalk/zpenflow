@@ -111,8 +111,6 @@ pub struct CursorBlitter {
 struct CachedCursor {
     width: u32,
     height: u32,
-    hot_x: i32,
-    hot_y: i32,
     /// Generation counter incremented when `update_shape` actually rebuilds
     /// the GPU texture. Lets the pipeline cheaply skip redundant uploads.
     generation: u64,
@@ -339,8 +337,6 @@ impl CursorBlitter {
         self.cursor = Some(CachedCursor {
             width: shape.width,
             height: shape.height,
-            hot_x: shape.hot_x,
-            hot_y: shape.hot_y,
             generation: next_gen,
             _texture: tex,
             srv,
@@ -350,9 +346,9 @@ impl CursorBlitter {
     }
 
     /// Composite the cached cursor onto the bound target at screen position
-    /// `(pos_x, pos_y)`. Position is in target-local pixels, with the OS
-    /// reporting it WITHOUT the hotspot applied — we subtract the hotspot
-    /// here to get the bitmap's top-left.
+    /// `(pos_x, pos_y)`. DXGI already reports the bitmap's top-left in
+    /// target-local pixels. Its hotspot is informational; subtracting it
+    /// again offsets centered brush cursors up and left.
     ///
     /// Returns silently when there's no cached shape, when the cursor lies
     /// fully off-target, or when DDA reported `visible == false` (caller
@@ -362,11 +358,9 @@ impl CursorBlitter {
             Some(c) => c,
             None => return Ok(()),
         };
-        let bitmap_x = pos_x - cursor.hot_x;
-        let bitmap_y = pos_y - cursor.hot_y;
         let quad = match compute_clipped_quad(
-            bitmap_x,
-            bitmap_y,
+            pos_x,
+            pos_y,
             cursor.width,
             cursor.height,
             self.target_w,
