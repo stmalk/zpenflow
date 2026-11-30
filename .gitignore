@@ -1,4 +1,23 @@
 # Rust / Cargo
+# Local secrets and signing material
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.key
+key.properties
+keystore.properties
+settings.local.json
+/LAB-NOTES.txt
+/tools/enable-prism-wifi.ps1
+
+/.build-tools/
+/share-ready/
+/test-logs/
+/release-lab/
 /target/
 **/target/
 *.rs.bk

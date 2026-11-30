@@ -1,3 +1,5 @@
+> This is the preserved upstream Chinese README. For this community fork's USB/Wi-Fi features, setup, test status and defaults, see [README.md](README.md).
+
 <div align="center">
 
 # Penflow
