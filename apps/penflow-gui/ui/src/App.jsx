@@ -6,6 +6,7 @@ import {
     Option,
     SpinButton,
     Field,
+    Input,
     Text,
     Title3,
     Subtitle2,
@@ -34,6 +35,7 @@ const useStyles = makeStyles({
         height: "100vh",
         boxSizing: "border-box",
         overflowY: "auto",
+        "& > *": { flexShrink: 0 },
     },
     header: {
         display: "flex",
@@ -62,12 +64,27 @@ const useStyles = makeStyles({
         ...shorthands.borderRadius("8px"),
     },
     cardTitle: {
+        display: "block",
         marginBottom: "12px",
         textTransform: "uppercase",
         letterSpacing: "0.05em",
         color: tokens.colorNeutralForeground3,
     },
+    connectionDetails: {
+        display: "flex",
+        flexDirection: "column",
+        gap: "12px",
+        marginTop: "16px",
+        marginBottom: "16px",
+    },
+    inlineActions: {
+        display: "flex",
+        flexWrap: "wrap",
+        gap: "8px",
+    },
+    warningTitle: { display: "block", marginBottom: "4px" },
     subCardTitle: {
+        display: "block",
         marginTop: "24px",
         marginBottom: "12px",
         paddingTop: "16px",
@@ -532,6 +549,24 @@ export default function App() {
         { kind: "key_tap",  mods: [],       key: "E", mouse: "left" },
     ]);
     const [saveMsg, setSaveMsg] = useState("");
+    const [localAddresses, setLocalAddresses] = useState([]);
+    const [addressError, setAddressError] = useState("");
+    const [addressesLoading, setAddressesLoading] = useState(false);
+    const [showWifiPassword, setShowWifiPassword] = useState(false);
+    const refreshAddresses = useCallback(async () => {
+        setAddressesLoading(true);
+        setAddressError("");
+        try {
+            setLocalAddresses(await invoke("get_local_addresses"));
+        } catch (error) {
+            setAddressError(String(error));
+        } finally {
+            setAddressesLoading(false);
+        }
+    }, []);
+    useEffect(() => {
+        if (settings?.connection === "wifi") refreshAddresses();
+    }, [settings?.connection, refreshAddresses]);
     const [elevated, setElevated] = useState(false);
     const [vddInstalled, setVddInstalled] = useState(true);
     const [vddInstalling, setVddInstalling] = useState(false);
@@ -597,7 +632,7 @@ export default function App() {
     // debounced auto-save effect below and by the Connect/Reconnect button to
     // flush any in-flight changes before the service restarts.
     const persistSettings = useCallback(async () => {
-        if (!settings) return;
+        if (!settings) return false;
         const next = {
             ...settings,
             bindings: {
@@ -619,8 +654,10 @@ export default function App() {
                     await invoke("relaunch_as_admin");
                 }
             }
+            return true;
         } catch (e) {
             setSaveMsg("error: " + e);
+            return false;
         }
     }, [settings, slots]);
 
@@ -653,7 +690,7 @@ export default function App() {
     const onToggle = useCallback(async () => {
         const cur = await invoke("get_status");
         if (cur.state === "stopped") {
-            await persistSettings();
+            if (!await persistSettings()) return;
             await invoke("start_service");
         } else {
             await invoke("stop_service");
@@ -664,7 +701,7 @@ export default function App() {
     // then start (if stopped) or stop+start (to re-apply settings while
     // already running).
     const onConnect = useCallback(async () => {
-        await persistSettings();
+        if (!await persistSettings()) return;
         const cur = await invoke("get_status");
         if (cur.state !== "stopped") {
             await invoke("stop_service");
@@ -739,8 +776,8 @@ export default function App() {
     return (
         <div className={styles.root}>
             <header className={styles.header}>
-                <Title3 className={styles.title}>Penflow</Title3>
-                <span className={styles.statusDetail}>{statusDescription(status)}</span>
+                <Title3 className={styles.title}>Penflow Lab</Title3>
+                <span className={styles.statusDetail} title={statusDescription(status)}>{statusDescription(status)}</span>
                 {reconnectVisible && (
                     <Tooltip
                         content="Reconnect — save settings and restart the session"
@@ -766,15 +803,34 @@ export default function App() {
                 </Button>
             </header>
 
+            {status.state === "error" && <MessageBar layout="multiline" intent="error">
+                <MessageBarBody>
+                    <MessageBarTitle className={styles.warningTitle}>Connection failed</MessageBarTitle>
+                    {/more than one device|more than one emulator/i.test(status.message || "")
+                        ? "ADB sees multiple devices. USB mode needs exactly one physical USB tablet. Disconnect other USB Android devices, then click Apply and reconnect."
+                        : /unauthorized/i.test(status.message || "")
+                            ? "Unlock the tablet and approve Allow USB debugging from this computer, then reconnect."
+                            : /offline/i.test(status.message || "")
+                                ? "ADB reports the tablet offline. Unlock it, reconnect the USB cable, and approve the debugging prompt if shown."
+                                : /no devices|no device|device.*not found/i.test(status.message || "")
+                                    ? "No USB tablet is available to ADB. Check the data cable, USB debugging, and the tablet's authorization prompt."
+                                    : "The connection could not be started. Review the details below."}
+                    <details style={{ marginTop: "8px", userSelect: "text", overflowWrap: "anywhere" }}>
+                        <summary>Full error details</summary>
+                        {status.message}
+                    </details>
+                </MessageBarBody>
+            </MessageBar>}
+
             {!vddInstalled && (
-                <MessageBar intent={vddInstallError ? "error" : "warning"}>
+                <MessageBar layout="multiline" intent={vddInstallError ? "error" : "warning"}>
                     <MessageBarBody>
-                        <MessageBarTitle>
-                            {vddInstallError ? "VDD install failed" : "Virtual Display Driver not installed"}
+                        <MessageBarTitle className={styles.warningTitle}>
+                            {vddInstallError ? "VDD install failed" : "Virtual Display Driver not detected"}
                         </MessageBarTitle>
                         {vddInstallError
                             ? vddInstallError
-                            : "Penflow needs the bundled Virtual Display Driver to capture an extended monitor instead of mirroring your desktop. Click Install — UAC will prompt once."}
+                            : "Extend mode needs the bundled display driver. Install it once, approve the Windows administrator prompt, then restart Penflow Lab. This test installer leaves driver setup to these controls."}
                     </MessageBarBody>
                     <MessageBarActions>
                         {vddInstalling
@@ -787,14 +843,14 @@ export default function App() {
             )}
 
             {!vmultiInstalled && (
-                <MessageBar intent={vmultiInstallError ? "error" : "warning"}>
+                <MessageBar layout="multiline" intent={vmultiInstallError ? "error" : "warning"}>
                     <MessageBarBody>
-                        <MessageBarTitle>
-                            {vmultiInstallError ? "Pen driver install failed" : "Pen driver not installed"}
+                        <MessageBarTitle className={styles.warningTitle}>
+                            {vmultiInstallError ? "Pen driver install failed" : "Pen driver not detected"}
                         </MessageBarTitle>
                         {vmultiInstallError
                             ? vmultiInstallError
-                            : "The bundled VMulti pen driver is missing — pen strokes will fall back to a lower-precision path with visible jitter on zoomed strokes. The MSI installer normally installs it; click Install if that step was skipped or blocked. UAC will prompt once."}
+                            : "Install the bundled VMulti driver for precise pen input. Approve the Windows administrator prompt. If it is already installed, reopen Penflow Lab as administrator to check access."}
                     </MessageBarBody>
                     <MessageBarActions>
                         {vmultiInstalling
@@ -807,6 +863,57 @@ export default function App() {
             )}
 
             <section className={styles.card}>
+                <Subtitle2 className={styles.cardTitle}>Connection</Subtitle2>
+                <Field label="Connect via" orientation="horizontal" className={styles.row}>
+                    <Dropdown value={settings.connection === "wifi" ? "Wi-Fi" : "USB"}
+                        selectedOptions={[settings.connection || "usb"]}
+                        onOptionSelect={(_, d) => setSettings({ ...settings, connection: d.optionValue })}>
+                        <Option value="usb">USB</Option>
+                        <Option value="wifi">Wi-Fi</Option>
+                    </Dropdown>
+                </Field>
+                {settings.connection !== "wifi" && <Caption1 block>To see this PC's address and set a pairing password, choose Wi-Fi above.</Caption1>}
+                {settings.connection === "wifi" && <div className={styles.connectionDetails}>
+                    <Text weight="semibold">This PC's local IPv4 addresses</Text>
+                    <Caption1 block>Use the adapter connected to the same router as your tablet. A wired Ethernet connection to that router also works.</Caption1>
+                    {localAddresses.map(({ adapter, address }) => (
+                        <Field key={`${adapter}:${address}`} label={adapter}>
+                            <Input aria-label={`PC address on ${adapter}`} readOnly value={address}
+                                onFocus={(event) => event.target.select()} />
+                        </Field>
+                    ))}
+                    {addressError && <Text role="alert">{addressError}</Text>}
+                    {!addressesLoading && !addressError && localAddresses.length === 0 &&
+                        <Caption1 block>No usable IPv4 address found. Connect this PC to your router, then refresh.</Caption1>}
+                    <div><Button size="small" disabled={addressesLoading} onClick={refreshAddresses}>
+                        {addressesLoading ? "Reading addresses…" : "Refresh addresses"}
+                    </Button></div>
+                    <Field label="Wi-Fi port" className={styles.row}>
+                        <Input type="number" min={1} max={65535} value={String(settings.wifi_port ?? 47891)}
+                            onChange={(_, d) => setSettings({ ...settings, wifi_port: Number(d.value) })} />
+                    </Field>
+                    <Field label="Pairing password" hint="Create a password here, or generate one. Enter the same password on the tablet. Use 12–128 ASCII characters.">
+                        <Input aria-label="Pairing password" type={showWifiPassword ? "text" : "password"}
+                            placeholder="Create a password (at least 12 characters)" value={settings.wifi_password || ""}
+                            onChange={(_, d) => setSettings({ ...settings, wifi_password: d.value })} />
+                    </Field>
+                    <div className={styles.inlineActions}>
+                        <Button size="small" onClick={() => {
+                            const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+                            const bytes = crypto.getRandomValues(new Uint8Array(16));
+                            const password = Array.from(bytes, (byte) => alphabet[byte % alphabet.length]).join("");
+                            setSettings({ ...settings, wifi_password: password });
+                        }}>Generate password</Button>
+                        <Button size="small" aria-pressed={showWifiPassword}
+                            onClick={() => setShowWifiPassword(!showWifiPassword)}>
+                            {showWifiPassword ? "Hide password" : "Show password"}
+                        </Button>
+                    </div>
+                    <Caption1 block>Click Apply and reconnect below. On the tablet, tap USB / Wi-Fi and enter the PC address, port and matching password. Allow Penflow Lab through Windows Firewall on your private network if prompted. This stream is unencrypted; use your trusted router.</Caption1>
+                </div>}
+                <div className={styles.connectionDetails}>
+                    <Button appearance="primary" onClick={onConnect}>Apply and reconnect</Button>
+                </div>
                 <Subtitle2 className={styles.cardTitle}>Display config</Subtitle2>
                 <Field label="Display mode" orientation="horizontal" className={styles.row}>
                     <Dropdown
