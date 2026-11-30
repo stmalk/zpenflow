@@ -1,8 +1,8 @@
 {
     "$schema": "https://schema.tauri.app/config/2",
-    "productName": "Penflow",
-    "version": "0.1.4",
-    "identifier": "dev.penflow.gui",
+    "productName": "Penflow Lab",
+    "version": "0.1.11",
+    "identifier": "dev.penflow.lab.gui",
     "build": {
         "beforeBuildCommand": "npm run build",
         "frontendDist": "../ui/dist"
@@ -11,7 +11,7 @@
         "withGlobalTauri": true,
         "windows": [
             {
-                "title": "Penflow",
+                "title": "Penflow Lab",
                 "width": 720,
                 "height": 720,
                 "minWidth": 640,
@@ -37,9 +37,9 @@
             "icons/icon.ico",
             "icons/icon.png"
         ],
-        "publisher": "Penflow",
+        "publisher": "Penflow Lab (community fork)",
         "shortDescription": "PC→Android pen-display bridge",
-        "longDescription": "Streams the desktop to an Android pen-display tablet over a USB ADB tunnel, with full Windows Ink pressure/tilt input back to the PC.",
+        "longDescription": "Community test fork of ZPenFlow with USB or trusted local Wi-Fi transport, reconnect recovery and configurable Windows Ink pen buttons.",
         "category": "Productivity",
         "resources": {
             "../../../installer/vdd-driver/MttVDD.inf":  "vdd/MttVDD.inf",
@@ -61,9 +61,7 @@
         },
         "windows": {
             "wix": {
-                "language": "en-US",
-                "fragmentPaths": ["wix/vdd-install.wxs", "wix/vmulti-install.wxs"],
-                "componentRefs": ["PenflowVddInstallActions", "PenflowVmultiInstallActions"]
+                "language": "en-US"
             }
         }
     }
