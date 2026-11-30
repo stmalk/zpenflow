@@ -274,14 +274,15 @@ impl Transport for AdbLocalAbstractTransport {
                     let adb_path = self.adb_path.clone();
                     let abstract_name = self.abstract_name.clone();
                     move || {
-                        let mut cmd = Command::new(&adb_path);
-                        cmd.args([
-                            "reverse",
-                            "--remove",
-                            &format!("localabstract:{abstract_name}"),
-                        ])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
+                        let mut cmd = adb_command(
+                            &adb_path,
+                            &[
+                                "reverse",
+                                "--remove",
+                                &format!("localabstract:{abstract_name}"),
+                            ],
+                        );
+                        cmd.stdout(Stdio::null()).stderr(Stdio::null());
                         let _ = silent(&mut cmd).status();
                     }
                 }),
@@ -299,14 +300,15 @@ impl Drop for AdbLocalAbstractTransport {
         // context and shouldn't deadlock if shutdown() is also racing.
         if let Ok(mut active) = self.reverse_active.try_lock() {
             if *active {
-                let mut cmd = Command::new(&self.adb_path);
-                cmd.args([
-                    "reverse",
-                    "--remove",
-                    &format!("localabstract:{}", self.abstract_name),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                let mut cmd = adb_command(
+                    &self.adb_path,
+                    &[
+                        "reverse",
+                        "--remove",
+                        &format!("localabstract:{}", self.abstract_name),
+                    ],
+                );
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
                 let _ = silent(&mut cmd).status();
                 *active = false;
             }
@@ -385,9 +387,21 @@ fn resolve_through_shim(cmd: &str) -> String {
     cmd.to_string()
 }
 
-fn run_adb(adb_path: &str, args: &[&str]) -> io::Result<Output> {
+fn adb_command(adb_path: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new(adb_path);
-    cmd.args(args)
+    // USB mode targets the physical USB device. A disconnected Android
+    // emulator can remain in ADB's device list and otherwise makes an
+    // unqualified reverse command fail with "more than one device/emulator".
+    if args.first() == Some(&"reverse") {
+        cmd.arg("-d");
+    }
+    cmd.args(args);
+    cmd
+}
+
+fn run_adb(adb_path: &str, args: &[&str]) -> io::Result<Output> {
+    let mut cmd = adb_command(adb_path, args);
+    cmd
         // Penflow's GUI binary has windows_subsystem="windows" in release,
         // so the parent process has NO console — and therefore NO valid
         // stdin handle. Some shim wrappers (notably scoop's shimexe) try
@@ -421,6 +435,24 @@ fn run_adb(adb_path: &str, args: &[&str]) -> io::Result<Output> {
 #[cfg(test)]
 mod resolve_through_shim_tests {
     use super::resolve_through_shim;
+
+    #[test]
+    fn usb_tunnel_and_cleanup_ignore_emulators() {
+        for args in [
+            vec!["reverse", "localabstract:penflow", "tcp:1234"],
+            vec!["reverse", "--remove", "localabstract:penflow"],
+        ] {
+            let command = super::adb_command("adb", &args);
+            let actual: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            assert_eq!(actual[0], "-d");
+            assert_eq!(&actual[1..], &args);
+        }
+        let daemon = super::adb_command("adb", &["start-server"]);
+        assert_eq!(daemon.get_args().collect::<Vec<_>>(), vec!["start-server"]);
+    }
 
     /// On non-Windows targets the function is a pass-through and the
     /// scoop-style shim parsing isn't compiled, so most of the body
