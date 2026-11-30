@@ -77,6 +77,7 @@ class VideoDecoder(
      *  `queueInputBuffer`'s presentationTimeUs, so the caller can match it
      *  against its own pending-sample map without any FIFO assumption. */
     private val onDecoded: (framePtsNs: Long, decodedNs: Long) -> Unit = { _, _ -> },
+    private val onFailure: (Throwable) -> Unit = {},
 ) {
 
     private val mime: String = mimeFor(codecId)
@@ -147,21 +148,13 @@ class VideoDecoder(
                 if (isAdreno620) {
                     // §10.2: KEY_OPERATING_RATE=240 + KEY_PRIORITY=0
                     // SIGSEGVs Adreno 620 (Snapdragon 765G). Use
-                    // moonlight's Short.MAX_VALUE workaround alone.
-                    setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                    // a bounded operating-rate hint without realtime priority.
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, (fps * 2).coerceIn(60, 240))
                     // do NOT set KEY_PRIORITY here.
                 } else {
-                    // `Short.MAX_VALUE` (32767) is moonlight's value for
-                    // "as fast as physically possible". Adreno's c2.qti
-                    // codec service interprets this as a hard hint to
-                    // hold the decoder block at peak clock — saves 1-3 ms
-                    // of decode tail vs. the predecessor's 240 hint
-                    // (which Qualcomm's DVFS treated as "I'll match real
-                    // demand" and slowly downclocked between frames).
-                    // Validated working on Adreno 720 (Snapdragon 8s Gen
-                    // 3 — the dev rig); Adreno 620 takes the branch
-                    // above to dodge a SIGSEGV from the same combo.
-                    setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                    // Give the decoder headroom relative to the actual stream,
+                    // without requesting maximum speed continuously.
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, (fps * 2).coerceIn(60, 240))
                     setInteger(MediaFormat.KEY_PRIORITY, 0)
                 }
             }
@@ -200,8 +193,12 @@ class VideoDecoder(
                 // the original PC pts_ns; the caller uses it to look up the
                 // matching recv sample without any FIFO ordering assumption.
                 val framePtsNs = info.presentationTimeUs * 1000L
-                c.releaseOutputBuffer(index, true)
-                onDecoded(framePtsNs, decodedNs)
+                try {
+                    c.releaseOutputBuffer(index, true)
+                    onDecoded(framePtsNs, decodedNs)
+                } catch (e: Exception) {
+                    onFailure(e)
+                }
             }
 
             override fun onError(c: MediaCodec, e: MediaCodec.CodecException) {
@@ -211,6 +208,7 @@ class VideoDecoder(
                         "recoverable=${e.isRecoverable} transient=${e.isTransient}",
                     e
                 )
+                onFailure(e)
             }
 
             override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {
@@ -268,6 +266,9 @@ class VideoDecoder(
      *  to the codec that it can drop any cached reference state and re-anchor. */
     fun feed(framePtsNs: Long, coded: ByteArray, isKeyframe: Boolean = false) {
         val parkedIndex: Int? = synchronized(lock) {
+            // Reconnect for a fresh IDR instead of accumulating seconds of
+            // compressed frames or dropping dependent P-frames arbitrarily.
+            check(pendingData.size < maxOf(8, fps / 4)) { "Decoder backlog exceeded 250 ms; reconnecting" }
             // Stash the keyframe flag with the queued data so the codec
             // callback applies it correctly when the buffer becomes
             // available later.
@@ -285,6 +286,7 @@ class VideoDecoder(
     }
 
     private fun feedBuffer(c: MediaCodec, index: Int, framePtsNs: Long, data: ByteArray) {
+        try {
         val buf = c.getInputBuffer(index) ?: return
         buf.clear()
         buf.put(data)
@@ -293,15 +295,18 @@ class VideoDecoder(
         }
         val flags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
         c.queueInputBuffer(index, 0, data.size, framePtsNs / 1000, flags)
+        } catch (e: Exception) {
+            onFailure(e)
+        }
     }
 
     fun stop() {
         try {
             codec.stop()
         } catch (_: IllegalStateException) {
+        } finally {
+            try { codec.release() } finally { codecThread.quitSafely() }
         }
-        codec.release()
-        codecThread.quitSafely()
     }
 
     companion object {

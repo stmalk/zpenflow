@@ -1,8 +1,11 @@
 package dev.penflow
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.graphics.Rect
 import android.os.Bundle
+import android.os.Build
+import android.os.PowerManager
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
@@ -12,6 +15,9 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
 
 /**
  * Top-level entry. Wires the Surface, the network client, and the pen
@@ -38,6 +44,111 @@ class MainActivity : Activity() {
      *  session; re-evaluated on reconnect. */
     @Volatile
     private var screenOff: Boolean = false
+    private var choosingConnection = false
+    private var reconnectOnSurface = false
+    private var hudEnabled = true
+    private var sessionConnected = false
+    private var manuallyDisconnected = false
+    private val systemBackCallback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        android.window.OnBackInvokedCallback { if (!choosingConnection) showConnectionOptions() }
+    } else null
+
+    private fun updateOverlayVisibility() {
+        val showControls = !sessionConnected || hudEnabled
+        statusView.visibility = if (showControls) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.connection_options).visibility = if (showControls) View.VISIBLE else View.GONE
+        findViewById<HudView>(R.id.hud).visibility =
+            if (sessionConnected && hudEnabled && !screenOff) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.disconnected_cover).visibility =
+            if (manuallyDisconnected) View.VISIBLE else View.GONE
+    }
+
+    private fun disconnectFromPc() {
+        manuallyDisconnected = true
+        getPreferences(MODE_PRIVATE).edit().putBoolean("manually_disconnected", true).apply()
+        reconnectOnSurface = false
+        client.disconnect()
+        screenOff = false
+        applyScreenBrightness(false)
+        surfaceView.visibility = View.VISIBLE
+    }
+    private val thermalListener = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        PowerManager.OnThermalStatusChangedListener { status ->
+            if (status >= PowerManager.THERMAL_STATUS_SEVERE && ::client.isInitialized) {
+                client.disconnect()
+                reconnectOnSurface = false
+                statusView.visibility = View.VISIBLE
+                statusView.text = "Paused: Android reports high temperature. Let the tablet cool, then reconnect."
+                applyScreenBrightness(false)
+            }
+        }
+    } else null
+
+    private fun startConnection(connection: PenflowClient.Connection = selectedConnection()) {
+        val power = getSystemService(PowerManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            power.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) {
+            statusView.visibility = View.VISIBLE
+            statusView.text = "Tablet temperature is high. Let it cool before reconnecting."
+            return
+        }
+        manuallyDisconnected = false
+        getPreferences(MODE_PRIVATE).edit().putBoolean("manually_disconnected", false).apply()
+        client.connect(detectDeviceCaps(), connection)
+    }
+
+    private fun selectedConnection(): PenflowClient.Connection {
+        val prefs = getPreferences(MODE_PRIVATE)
+        return PenflowClient.Connection(
+            host = prefs.getString("wifi_host", "") ?: "",
+            port = prefs.getInt("wifi_port", 47891),
+            password = prefs.getString("wifi_password", "") ?: "",
+        )
+    }
+
+    private fun showConnectionOptions() {
+        choosingConnection = true
+        val current = selectedConnection()
+        val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 16, 32, 16) }
+        val host = EditText(this).apply { hint = "PC local IPv4 address (e.g. 192.168.1.10)"; setSingleLine(true); setText(current.host) }
+        val port = EditText(this).apply { hint = "Port"; inputType = android.text.InputType.TYPE_CLASS_NUMBER; setText(current.port.toString()) }
+        val password = EditText(this).apply { hint = "Same pairing password as desktop"; inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD; setText(current.password) }
+        val disconnect = Button(this).apply {
+            text = "Disconnect from PC"
+            isEnabled = !manuallyDisconnected
+        }
+        layout.addView(disconnect); layout.addView(host); layout.addView(port); layout.addView(password)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Connection — USB or Wi-Fi")
+            .setMessage("Wi-Fi: enter the PC address and pairing password. Use your trusted router; traffic is unencrypted. To hide drawing overlays, turn off Show tablet HUD overlay on the PC and apply/reconnect. Android Back opens this menu even when controls are hidden.")
+            .setView(layout)
+            .setPositiveButton("Connect Wi-Fi", null)
+            .setNeutralButton("Connect USB") { _, _ ->
+                getPreferences(MODE_PRIVATE).edit().putString("wifi_host", "").apply()
+                startConnection(PenflowClient.Connection())
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+        disconnect.setOnClickListener {
+            disconnectFromPc()
+            dialog.dismiss()
+        }
+        dialog.setOnDismissListener { choosingConnection = false }
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val number = port.text.toString().toIntOrNull()
+                if (host.text.isBlank()) { host.error = "Enter the PC address"; return@setOnClickListener }
+                if (number == null || number !in 1..65535) { port.error = "Use a port from 1 to 65535"; return@setOnClickListener }
+                if (password.text.toString().toByteArray(Charsets.UTF_8).size !in 12..128) { password.error = "Use 12–128 UTF-8 bytes"; return@setOnClickListener }
+                val selected = PenflowClient.Connection(host.text.toString().trim(), number, password.text.toString())
+                getPreferences(MODE_PRIVATE).edit().putString("wifi_host", selected.host)
+                    .putInt("wifi_port", selected.port).putString("wifi_password", selected.password).apply()
+                startConnection(selected)
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -45,6 +156,16 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
         surfaceView = findViewById(R.id.video_surface)
         statusView = findViewById(R.id.status)
+        manuallyDisconnected = getPreferences(MODE_PRIVATE).getBoolean("manually_disconnected", false)
+        updateOverlayVisibility()
+        findViewById<Button>(R.id.connection_options).setOnClickListener { showConnectionOptions() }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            systemBackCallback?.let {
+                onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, it,
+                )
+            }
+        }
 
         // Hide system UI for fullscreen pen-display experience.
         window.decorView.systemUiVisibility = (
@@ -59,6 +180,10 @@ class MainActivity : Activity() {
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 currentSurface = holder.surface
+                if (reconnectOnSurface && !manuallyDisconnected && ::client.isInitialized) {
+                    reconnectOnSurface = false
+                    startConnection()
+                }
                 Log.i(TAG, "surface ready ${surfaceView.width}x${surfaceView.height}")
             }
 
@@ -68,6 +193,10 @@ class MainActivity : Activity() {
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 currentSurface = null
+                if (::client.isInitialized && !screenOff && !manuallyDisconnected) {
+                    reconnectOnSurface = true
+                    client.disconnect()
+                }
             }
         })
 
@@ -103,14 +232,8 @@ class MainActivity : Activity() {
             hud = hud,
             onClientConfig = { cfg ->
                 runOnUiThread {
-                    val vis = if (cfg.hudEnabled) android.view.View.VISIBLE
-                              else android.view.View.GONE
-                    // The HUD toggle hides BOTH overlays the user sees on the
-                    // tablet: the right-side latency panel (HudView) and the
-                    // top-left status / resolution readout. They're separate
-                    // Views but conceptually one "instrumentation overlay".
-                    hud.visibility = vis
-                    statusView.visibility = vis
+                    if (manuallyDisconnected) return@runOnUiThread
+                    hudEnabled = cfg.hudEnabled
 
                     // Screen-off: hide the video surface and dim the panel
                     // (no video will arrive). Pen + touch input still flow.
@@ -119,6 +242,7 @@ class MainActivity : Activity() {
                         if (cfg.screenOff) android.view.View.GONE
                         else android.view.View.VISIBLE
                     applyScreenBrightness(cfg.screenOff)
+                    updateOverlayVisibility()
                 }
             },
         )
@@ -126,20 +250,39 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        client.connect(detectDeviceCaps())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            thermalListener?.let { getSystemService(PowerManager::class.java).addThermalStatusListener(mainExecutor, it) }
+        }
+        if (manuallyDisconnected) renderState(PenflowClient.State.Disconnected)
+        else startConnection()
     }
 
     override fun onStop() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            thermalListener?.let { getSystemService(PowerManager::class.java).removeThermalStatusListener(it) }
+        }
         client.disconnect()
         super.onStop()
     }
 
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            systemBackCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+        }
         client.close()
         super.onDestroy()
     }
 
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (!choosingConnection) showConnectionOptions()
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (manuallyDisconnected) return super.dispatchTouchEvent(ev)
+        val connectionButtonRect = Rect()
+        findViewById<View>(R.id.connection_options).getGlobalVisibleRect(connectionButtonRect)
+        if (choosingConnection || connectionButtonRect.contains(ev.rawX.toInt(), ev.rawY.toInt())) return super.dispatchTouchEvent(ev)
         // Pen events first (they use a different toolType so don't conflict with
         // touch). If the pen capture rejects the event (toolType=FINGER), fall
         // through to touch capture.
@@ -149,14 +292,20 @@ class MainActivity : Activity() {
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (manuallyDisconnected || choosingConnection) return super.dispatchGenericMotionEvent(ev)
         // Hover events from the pen go through here while not contacting.
         if (penCapture.consume(ev)) return true
         return super.dispatchGenericMotionEvent(ev)
     }
 
     private fun renderState(st: PenflowClient.State) {
+        // Ignore a state update already queued by the old connection after
+        // the user deliberately stopped it on the UI thread.
+        if (manuallyDisconnected && st !is PenflowClient.State.Disconnected) return
+        sessionConnected = st is PenflowClient.State.Connected
         statusView.text = when (st) {
-            PenflowClient.State.Disconnected -> "disconnected"
+            PenflowClient.State.Disconnected -> if (manuallyDisconnected)
+                "Disconnected — choose USB / Wi-Fi to reconnect" else "disconnected"
             PenflowClient.State.Connecting -> "connecting…"
             is PenflowClient.State.Connected -> if (screenOff)
                 "pen tablet — display off (${st.width}x${st.height} target)"
@@ -164,6 +313,7 @@ class MainActivity : Activity() {
                 "connected ${st.width}x${st.height}@${st.fps}"
             is PenflowClient.State.Error -> "error: ${st.message}"
         }
+        updateOverlayVisibility()
         if (st is PenflowClient.State.Connected) {
             // Run the contain layout in both modes so activeRect preserves
             // the target monitor's aspect ratio — otherwise pen strokes

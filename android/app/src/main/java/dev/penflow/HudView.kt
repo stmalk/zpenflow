@@ -10,9 +10,11 @@ import android.widget.TextView
 /**
  * Translucent fixed-position overlay that renders the running latency summary.
  *
- * The headline metric is **true end-to-end** latency: from the moment a frame
+ * The headline metric is estimated stream latency: from the moment a frame
  * was captured on the PC (server-stamped pts_ns) to the moment it appears on
- * the Android display (decodedNs + 1 vsync). PC and Android clocks are bridged
+ * reaches decoding, plus one negotiated frame period as a display estimate.
+ * This does not measure input latency or actual panel presentation.
+ * PC and Android clocks are bridged
  * by the NTP-style TimeSync ping/pong; until at least one sync sample arrives,
  * we show "—" instead of nonsense.
  *
@@ -193,7 +195,7 @@ class HudView @JvmOverloads constructor(
         val st = serverTelemetry
         text = buildString {
             if (timeSyncReady) {
-                append("e2e ").append(formatUs(s.avgTrueE2eUs))
+                append("stream est ").append(formatUs(s.avgTrueE2eUs))
                 append("  p99 ").append(formatUs(s.p99TrueE2eUs)).append('\n')
                 append("enc ").append(formatUs(s.avgEncodeUs))
                 append("  net ").append(formatUs(s.avgNetUs))
@@ -201,7 +203,7 @@ class HudView @JvmOverloads constructor(
                 append("  dsp ").append(formatUs(s.avgDisplayUs)).append('\n')
                 append("recv→disp ").append(formatUs(s.avgRecvE2eUs))
             } else {
-                append("e2e —  (waiting for time sync)\n")
+                append("stream est —  (waiting for time sync)\n")
                 append("enc ").append(formatUs(s.avgEncodeUs))
                 append("  dec ").append(formatUs(s.avgDecodeUs))
                 append("  dsp ").append(formatUs(s.avgDisplayUs)).append('\n')

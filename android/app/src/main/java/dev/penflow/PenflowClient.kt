@@ -12,10 +12,17 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.Closeable
+import java.net.Socket
+import java.net.InetSocketAddress
+import kotlinx.coroutines.cancelAndJoin
 
 /**
  * Owns the local-abstract socket to the PC server and pumps:
@@ -41,7 +48,8 @@ class PenflowClient(
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var socket: LocalSocket? = null
+    @Volatile private var socket: Closeable? = null
+    @Volatile private var acceptingInput = false
     private var output: DataOutputStream? = null
     private var decoder: VideoDecoder? = null
     private val sendMutex = Mutex()
@@ -62,18 +70,16 @@ class PenflowClient(
     // per-event `scope.launch { ... }` pattern, which delivered events out of
     // order whenever the IO dispatcher scheduled them across multiple cores.
     //
-    // UNLIMITED capacity: at 240 Hz × 31 bytes/event = 7.5 KB/s, even seconds
-    // of consumer lag fits comfortably in memory. Dropping samples on
-    // back-pressure would cause the same "flying line" artefact the channel
-    // is meant to fix.
+    // Bound retained input during a stalled send. Overflow closes the session
+    // rather than replaying an arbitrarily old gesture after recovery.
     private val penChannel: Channel<PenInputCapture.PenSample> =
-        Channel(Channel.UNLIMITED)
+        Channel(1024)
 
     // Same FIFO discipline as pen events. Touch state is order-sensitive (a
     // late-arriving "down" after a "move" would confuse the server-side
     // diff that derives DOWN/UP transitions).
     private val touchChannel: Channel<TouchInputCapture.TouchSnapshot> =
-        Channel(Channel.UNLIMITED)
+        Channel(256)
 
     private data class PendingSample(
         val ptsNs: Long, val captureUs: Int?, val encodeUs: Int?, val recvNs: Long,
@@ -100,11 +106,13 @@ class PenflowClient(
      * decoder genuinely drops outputs forever. 1 second ≈ 60 frames at our
      * default fps which is plenty of slack for any transient hiccup. */
     private val pendingSampleMaxAgeNs = 1_000_000_000L
+    @Volatile private var estimatedDisplayDelayNs = 16_666_667L
 
     private fun onDecoderFrameDone(framePtsNs: Long, decodedNs: Long) {
         val s = pendingFrameSamples.remove(framePtsNs) ?: return
-        // Approximate displayedNs as decodedNs + 1 vsync (8.33 ms @ 120 Hz).
-        val displayedNs = decodedNs + 8_333_333L
+        // Estimate one frame period at the negotiated source rate. This is
+        // not a display presentation timestamp or a pen-to-photon measurement.
+        val displayedNs = decodedNs + estimatedDisplayDelayNs
         hud?.recordFrameSample(
             s.ptsNs, s.captureUs, s.encodeUs, s.recvNs, decodedNs, displayedNs,
             timeSync.pcMinusAndroidNs, timeSync.isReady(),
@@ -124,22 +132,42 @@ class PenflowClient(
      * socket with exponential backoff and re-handshakes whenever the PC
      * comes back.
      */
-    fun connect(deviceCaps: DeviceCaps) {
+    data class Connection(val host: String = "", val port: Int = 47891, val password: String = "")
+
+    fun connect(deviceCaps: DeviceCaps, connection: Connection = Connection()) {
         stopRequested = false
-        connectJob?.cancel()
+        val previous = connectJob
+        previous?.cancel()
+        try { socket?.close() } catch (_: Exception) {}
         connectJob = scope.launch {
+            previous?.cancelAndJoin()
             var backoffMs = 500L
             while (!stopRequested) {
                 try {
                     onState(State.Connecting)
-                    val sock = LocalSocket().apply {
-                        connect(
-                            LocalSocketAddress(abstractName, LocalSocketAddress.Namespace.ABSTRACT)
-                        )
+                    val input: DataInputStream
+                    val out: DataOutputStream
+                    if (connection.host.isBlank()) {
+                        val sock = LocalSocket()
+                        socket = sock
+                        sock.connect(LocalSocketAddress(abstractName, LocalSocketAddress.Namespace.ABSTRACT))
+                        sock.soTimeout = 15000
+                        input = DataInputStream(sock.inputStream)
+                        out = DataOutputStream(sock.outputStream)
+                    } else {
+                        val sock = Socket()
+                        socket = sock
+                        sock.tcpNoDelay = true
+                        sock.connect(InetSocketAddress(connection.host, connection.port), 5000)
+                        sock.soTimeout = 15000
+                        input = DataInputStream(sock.getInputStream())
+                        out = DataOutputStream(sock.getOutputStream())
+                        val password = connection.password.toByteArray(Charsets.UTF_8)
+                        require(password.size in 12..128) { "Pairing password must be 12–128 bytes" }
+                        out.writeShort(password.size)
+                        out.write(password)
+                        out.flush()
                     }
-                    socket = sock
-                    val out = DataOutputStream(sock.outputStream)
-                    val input = DataInputStream(sock.inputStream)
                     output = out
                     // handshakeAndPump returns when the session ends
                     // (clean disconnect or read-loop EOF/error).
@@ -150,8 +178,10 @@ class PenflowClient(
                     throw e
                 } catch (t: Throwable) {
                     Log.w(TAG, "session ended (${t.javaClass.simpleName}: ${t.message}); will retry")
+                    onState(State.Error(t.message ?: "Connection failed"))
+                } finally {
+                    cleanupSessionState()
                 }
-                cleanupSessionState()
                 if (stopRequested) break
                 onState(State.Disconnected)
                 kotlinx.coroutines.delay(backoffMs)
@@ -163,16 +193,25 @@ class PenflowClient(
 
     /** Tear down per-session jobs / streams without exiting the
      *  reconnect loop. Safe to call multiple times. */
-    private fun cleanupSessionState() {
-        touchSendJob?.cancel(); touchSendJob = null
-        penSendJob?.cancel(); penSendJob = null
-        timeSyncJob?.cancel(); timeSyncJob = null
-        readerJob?.cancel(); readerJob = null
+    private suspend fun cleanupSessionState() = withContext(NonCancellable) {
+        acceptingInput = false
+        // Close first to interrupt Java's blocking socket IO, then join every
+        // old sender before another session can reuse the queues/socket field.
         try { socket?.close() } catch (_: Throwable) {}
+        val jobs = listOfNotNull(touchSendJob, penSendJob, timeSyncJob, readerJob)
+        jobs.forEach { it.cancel() }
+        jobs.forEach { it.join() }
+        touchSendJob = null
+        penSendJob = null
+        timeSyncJob = null
+        readerJob = null
         socket = null
         output = null
-        decoder?.stop()
+        try { decoder?.stop() } catch (e: Exception) { Log.w(TAG, "decoder cleanup failed", e) }
         decoder = null
+        while (penChannel.tryReceive().isSuccess) { }
+        while (touchChannel.tryReceive().isSuccess) { }
+        pendingFrameSamples.clear()
     }
 
     private suspend fun handshakeAndPump(
@@ -209,6 +248,7 @@ class PenflowClient(
                     "expected HELLO_PC, got 0x${"%02x".format(helloType.toInt() and 0xFF)}"
                 }
                 val hello = Protocol.decodeHelloPc(helloPayload)
+                estimatedDisplayDelayNs = 1_000_000_000L / hello.fps.coerceAtLeast(1)
                 Log.i(TAG, "HELLO_PC ${hello.width}x${hello.height}@${hello.fps} codec=${hello.codec}")
 
                 // 3. wait for VIDEO_CONFIG (csd-0). CLIENT_CONFIG may
@@ -243,22 +283,28 @@ class PenflowClient(
                     null
                 } else {
                     val surface = waitForSurface()
+                    val decoderSocket = socket
                     VideoDecoder(
                         hello.width, hello.height, hello.fps, hello.codec, surface, csd0!!,
                         onDecoded = { framePtsNs, decodedNs -> onDecoderFrameDone(framePtsNs, decodedNs) },
+                        onFailure = { failure ->
+                            Log.e(TAG, "decoder failed; reconnecting", failure)
+                            try { decoderSocket?.close() } catch (_: Exception) {}
+                        },
                     ).also {
-                        it.start()
                         decoder = it
+                        it.start()
                     }
                 }
                 onState(State.Connected(hello.width, hello.height, hello.fps))
+                acceptingInput = true
 
                 // 5. read frames forever (this is the session lifetime —
                 //    we await the read loop so handshakeAndPump only
                 //    returns when the session genuinely ends; see the
                 //    reconnect loop in `connect()` which expects exactly
                 //    that semantic).
-                val rJob = scope.launch { readLoop(input, dec) }
+                val rJob = scope.async { readLoop(input, dec) }
                 readerJob = rJob
 
                 // 6. start periodic time-sync ping (1 Hz)
@@ -274,7 +320,7 @@ class PenflowClient(
                 // EOF, decode error, or it was canceled). The auxiliary
                 // jobs get torn down by `cleanupSessionState()` in the
                 // outer reconnect loop.
-                rJob.join()
+                rJob.await()
     }
 
     private suspend fun waitForSurface(): Surface {
@@ -304,7 +350,7 @@ class PenflowClient(
                     // callback can fire as soon as feed() returns, and we
                     // want the matching entry already in the map.
                     if (hud != null) {
-                        pendingFrameSamples[header.ptsNs] =
+                        pendingFrameSamples[(header.ptsNs / 1000) * 1000] =
                             PendingSample(header.ptsNs, header.captureUs, header.encodeUs, recvNs)
                         // Evict samples older than `pendingSampleMaxAgeNs`
                         // so the map stays bounded if MediaCodec ever
@@ -369,6 +415,7 @@ class PenflowClient(
             }
         } catch (t: Throwable) {
             Log.w(TAG, "time-sync send failed", t)
+            try { socket?.close() } catch (_: Exception) {}
         }
     }
 
@@ -379,14 +426,22 @@ class PenflowClient(
      * to preserve FIFO order on the wire.
      */
     fun sendPenEvent(s: PenInputCapture.PenSample) {
+        if (!acceptingInput) return
         val r = penChannel.trySend(s)
-        if (r.isFailure) Log.w(TAG, "pen channel rejected sample (closed?)")
+        if (r.isFailure) {
+            Log.w(TAG, "pen sender stalled; reconnecting")
+            try { socket?.close() } catch (_: Exception) {}
+        }
     }
 
     /** Called from MotionEvent dispatch thread; just enqueues. */
     fun sendTouchSnapshot(snap: TouchInputCapture.TouchSnapshot) {
+        if (!acceptingInput) return
         val r = touchChannel.trySend(snap)
-        if (r.isFailure) Log.w(TAG, "touch channel rejected snapshot (closed?)")
+        if (r.isFailure) {
+            Log.w(TAG, "touch sender stalled; reconnecting")
+            try { socket?.close() } catch (_: Exception) {}
+        }
     }
 
     private suspend fun touchSendLoop(out: DataOutputStream) {
@@ -398,6 +453,8 @@ class PenflowClient(
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "touch send failed", t)
+                try { socket?.close() } catch (_: Exception) {}
+                return
             }
         }
     }
@@ -421,21 +478,19 @@ class PenflowClient(
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "pen send failed", t)
+                try { socket?.close() } catch (_: Exception) {}
+                return
             }
         }
     }
 
     fun disconnect() {
         stopRequested = true
+        acceptingInput = false
         connectJob?.cancel()
-        connectJob = null
-        try {
-            output?.let {
-                Protocol.sendMsg(it, Protocol.MSG_ANDROID_GOODBYE, ByteArray(0))
-            }
-        } catch (_: Throwable) {
-        }
-        cleanupSessionState()
+        // Closing interrupts blocking socket reads/writes. Codec teardown runs
+        // in the connection coroutine's finally block, away from the UI thread.
+        try { socket?.close() } catch (_: Exception) {}
         onState(State.Disconnected)
     }
 
