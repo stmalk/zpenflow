@@ -100,7 +100,7 @@ jobs:
         run: |
           $msi = Get-ChildItem `
             -Path target/release/bundle/msi `
-            -Filter "Penflow_*_x64_en-US.msi" `
+            -Filter "Penflow Lab_*_x64_en-US.msi" `
             -ErrorAction Stop |
             Select-Object -First 1
           if (-not $msi) { throw "MSI not produced — check the build log" }
@@ -161,10 +161,9 @@ jobs:
         # production signing keystore for Penflow yet, and an unsigned
         # release APK can't be installed via `adb install` on Android 14+
         # (INSTALL_PARSE_FAILED_NO_CERTIFICATES). Debug builds install
-        # fine — they're signed by the universal Android debug keystore.
-        # With `minifyEnabled false` in app/build.gradle, debug and
-        # release APKs are otherwise byte-for-byte equivalent for our
-        # workload, so the practical difference is just the signature.
+        # fine for testing, but a runner generates its own debug key.
+        # Successive CI runs do NOT share a stable signing identity and
+        # cannot serve as a reliable in-place Android update channel.
         # When a real signing keystore + GitHub secrets exist, switch
         # this step to assembleRelease + a signing config.
         #
@@ -183,12 +182,9 @@ jobs:
           src="android/app/build/outputs/apk/debug/app-debug.apk"
           test -f "$src" || { echo "APK not found at $src"; exit 1; }
           # Rename so the download filename communicates the version.
-          # We drop the "-debug" suffix on the public-facing artefact
-          # because the only practical difference vs a release APK is
-          # the signing keystore (see comment on the Build step), and
-          # the suffix would just confuse users into thinking they're
-          # downloading an unfinished build.
-          dst="penflow-android-${GITHUB_REF_NAME:-dev}.apk"
+          # Keep the debug suffix visible: runner-generated signing keys
+          # do not provide a stable Android update channel.
+          dst="penflow-lab-android-${GITHUB_REF_NAME:-dev}-debug.apk"
           cp "$src" "$dst"
           size=$(stat -c%s "$dst")
           echo "path=$dst"        >> "$GITHUB_OUTPUT"
