@@ -67,6 +67,8 @@ pub enum ServiceState {
 /// Public interface to the background service. Owned by Tauri's managed
 /// state.
 pub struct Service {
+    /// Serialize lifecycle commands without holding the state lock across joins.
+    lifecycle: Mutex<()>,
     inner: Mutex<Inner>,
     /// Broadcasts every state transition. Frontend subscribes; commands
     /// call `current()` for the latest snapshot.
@@ -88,6 +90,7 @@ impl Service {
     pub fn new(settings: SharedSettings) -> Self {
         let (tx, _) = broadcast::channel(16);
         Self {
+            lifecycle: Mutex::new(()),
             inner: Mutex::new(Inner {
                 task: None,
                 cancel: None,
@@ -110,6 +113,7 @@ impl Service {
 
     /// Start the accept-loop if not already running.
     pub async fn start(self: &Arc<Self>) {
+        let _lifecycle = self.lifecycle.lock().await;
         let mut inner = self.inner.lock().await;
         if inner.task.is_some() {
             return;
@@ -125,11 +129,15 @@ impl Service {
 
     /// Stop the accept-loop. Cancels any in-flight session as well.
     pub async fn stop(&self) {
-        let mut inner = self.inner.lock().await;
-        if let Some(c) = inner.cancel.take() {
+        let _lifecycle = self.lifecycle.lock().await;
+        let (cancel, task) = {
+            let mut inner = self.inner.lock().await;
+            (inner.cancel.take(), inner.task.take())
+        };
+        if let Some(c) = cancel {
             let _ = c.send(());
         }
-        if let Some(t) = inner.task.take() {
+        if let Some(mut t) = task {
             // Give the loop time to finish naturally — `VddController`'s
             // Drop spawns the helper-shutdown sequence (5 s wait for the
             // helper to acknowledge stop + actually run devcon disable),
@@ -137,10 +145,15 @@ impl Service {
             // some slack so the persistent `devcon disable` writes
             // before the process exits (issue #22 — short timeout would
             // race the cleanup and leak VDD enabled).
-            let _ = tokio::time::timeout(Duration::from_secs(10), t).await;
+            if tokio::time::timeout(Duration::from_secs(10), &mut t)
+                .await
+                .is_err()
+            {
+                t.abort();
+                let _ = t.await;
+            }
         }
-        inner.last_state = ServiceState::Stopped;
-        let _ = self.events.send(ServiceState::Stopped);
+        self.emit(ServiceState::Stopped).await;
     }
 
     async fn emit(&self, s: ServiceState) {
@@ -165,44 +178,60 @@ impl Service {
             let adb_path = bundled_or_path_adb();
             eprintln!("[service] preparing — adb at '{adb_path}'");
 
-            let transport: Arc<dyn Transport> =
-                match AdbLocalAbstractTransport::bind_with_adb("penflow", adb_path).await {
-                    Ok(t) => {
-                        eprintln!("[service] adb reverse OK; bound port={}", t.bound_port());
-                        self.emit(ServiceState::Listening).await;
-                        Arc::new(t)
-                    }
-                    Err(e) => {
-                        let full = format!("adb reverse failed: {e}");
-                        eprintln!("[service] {full}");
-                        // Also append to a debug log under %APPDATA% so the
-                        // FULL stderr survives release builds (where the
-                        // GUI has no console attached) and survives the
-                        // UI's truncation of the error badge — which only
-                        // shows the first ~80 chars and clips real
-                        // diagnostic detail like "Shim: Could not start
-                        // the executable" with an ellipsis.
-                        log_diagnostic(&full);
-                        // "adb not on PATH" can never be fixed by retrying —
-                        // back off hard so we're not respawning adb 30× a
-                        // minute and (pre-CREATE_NO_WINDOW fix) flashing
-                        // a console window each time. Other errors
-                        // (transient daemon hiccup, USB unplug) get a
-                        // shorter retry.
-                        let missing_binary = e.kind() == std::io::ErrorKind::NotFound
-                            || e.to_string().contains("Is adb on PATH?");
-                        let backoff = if missing_binary {
-                            Duration::from_secs(30)
-                        } else {
-                            Duration::from_secs(5)
-                        };
-                        self.emit(ServiceState::Error { message: full }).await;
-                        tokio::select! {
-                            _ = tokio::time::sleep(backoff) => continue,
-                            _ = &mut cancel => return,
+            let connection_settings = self.settings.read().unwrap().clone();
+            let bind_result: std::io::Result<Arc<dyn Transport>> = tokio::select! {
+                _ = &mut cancel => return,
+                result = async {
+                    match connection_settings.connection {
+                        settings::ConnectionMode::Usb => {
+                            AdbLocalAbstractTransport::bind_with_adb("penflow", adb_path).await
+                                .map(|t| Arc::new(t) as Arc<dyn Transport>)
+                        }
+                        settings::ConnectionMode::Wifi => {
+                            penflow_transport::wifi::WifiTransport::bind(
+                                &format!("0.0.0.0:{}", connection_settings.wifi_port),
+                                &connection_settings.wifi_password,
+                            ).await.map(|t| Arc::new(t) as Arc<dyn Transport>)
                         }
                     }
-                };
+                } => result,
+            };
+            let transport: Arc<dyn Transport> = match bind_result {
+                Ok(t) => {
+                    self.emit(ServiceState::Listening).await;
+                    t
+                }
+                Err(e) => {
+                    let full = format!("connection setup failed: {e}");
+                    eprintln!("[service] {full}");
+                    // Also append to a debug log under %APPDATA% so the
+                    // FULL stderr survives release builds (where the
+                    // GUI has no console attached) and survives the
+                    // UI's truncation of the error badge — which only
+                    // shows the first ~80 chars and clips real
+                    // diagnostic detail like "Shim: Could not start
+                    // the executable" with an ellipsis.
+                    log_diagnostic(&full);
+                    // "adb not on PATH" can never be fixed by retrying —
+                    // back off hard so we're not respawning adb 30× a
+                    // minute and (pre-CREATE_NO_WINDOW fix) flashing
+                    // a console window each time. Other errors
+                    // (transient daemon hiccup, USB unplug) get a
+                    // shorter retry.
+                    let missing_binary = e.kind() == std::io::ErrorKind::NotFound
+                        || e.to_string().contains("Is adb on PATH?");
+                    let backoff = if missing_binary {
+                        Duration::from_secs(30)
+                    } else {
+                        Duration::from_secs(5)
+                    };
+                    self.emit(ServiceState::Error { message: full }).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => continue,
+                        _ = &mut cancel => return,
+                    }
+                }
+            };
 
             eprintln!("[service] building session config (VDD detect…)");
             let cfg = build_session_config(&self.settings);
@@ -354,7 +383,7 @@ fn log_diagnostic(msg: &str) {
     let Some(base) = std::env::var_os("APPDATA").map(std::path::PathBuf::from) else {
         return;
     };
-    let dir = base.join("Penflow");
+    let dir = base.join("Penflow Lab");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }

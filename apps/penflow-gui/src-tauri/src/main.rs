@@ -3,6 +3,7 @@
 // visible while developing.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod network;
 mod os;
 mod service;
 mod settings;
@@ -207,6 +208,50 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
+/// Assign both Windows icon slots. The runtime's ordinary set_icon path
+/// updates ICON_SMALL, while the taskbar and Alt-Tab use ICON_BIG.
+#[cfg(windows)]
+fn set_windows_icons(window: &tauri::WebviewWindow) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, SM_CXICON,
+        SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+    };
+
+    let native = window.hwnd().map_err(|error| error.to_string())?;
+    let hwnd = HWND(native.0);
+    unsafe {
+        let module = GetModuleHandleW(None).map_err(|error| error.to_string())?;
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        for (slot, width, height) in [
+            (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+            (ICON_BIG, SM_CXICON, SM_CYICON),
+        ] {
+            // Tauri's generated resource.rc embeds icon.ico as resource 32512.
+            // LR_SHARED keeps the icon owned by the module for its lifetime.
+            let icon = LoadImageW(
+                Some(HINSTANCE(module.0)),
+                PCWSTR(32512usize as *const u16),
+                IMAGE_ICON,
+                GetSystemMetricsForDpi(width, dpi),
+                GetSystemMetricsForDpi(height, dpi),
+                LR_SHARED,
+            )
+            .map_err(|error| error.to_string())?;
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(slot as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
     // Same hand-off ladder as startup: prefer the no-UAC scheduled
@@ -339,6 +384,9 @@ fn main() -> std::process::ExitCode {
                 // returns Err but it's not fatal).
                 #[cfg(target_os = "windows")]
                 if let Some(window) = app.get_webview_window("main") {
+                    if let Err(error) = set_windows_icons(&window) {
+                        eprintln!("[gui] Windows icon setup failed: {error}");
+                    }
                     match window_vibrancy::apply_mica(&window, Some(true)) {
                         Ok(()) => eprintln!("[gui] Win11 Mica applied"),
                         Err(e) => eprintln!("[gui] Mica unavailable ({e}); window will be opaque"),
@@ -420,6 +468,7 @@ fn main() -> std::process::ExitCode {
         })
         .invoke_handler(tauri::generate_handler![
             get_settings,
+            network::get_local_addresses,
             save_settings,
             get_status,
             start_service,

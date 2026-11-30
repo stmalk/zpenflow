@@ -15,6 +15,15 @@ use serde::{Deserialize, Serialize};
 /// the predecessor `run_session` example used as hardcoded constants.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
+    /// USB reverse tunnel or direct local-network connection.
+    #[serde(default)]
+    pub connection: ConnectionMode,
+    /// Local-network TCP port. Used only in Wi-Fi mode.
+    #[serde(default = "default_wifi_port")]
+    pub wifi_port: u16,
+    /// Shared pairing password; Wi-Fi traffic is intended for trusted LANs.
+    #[serde(default)]
+    pub wifi_password: String,
     /// Virtual display resolution to publish through the bundled VDD.
     /// The engine captures whatever mode Windows enumerates after the
     /// VDD is enabled, so changing this affects the next tablet session.
@@ -70,6 +79,9 @@ fn default_hud_enabled() -> bool {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            connection: ConnectionMode::default(),
+            wifi_port: default_wifi_port(),
+            wifi_password: String::new(),
             vdd_resolution: DisplayResolution::default(),
             bitrate_bps: default_bitrate(),
             fps: default_fps(),
@@ -85,6 +97,19 @@ impl Default for Settings {
     }
 }
 
+/// User-selected transport; old settings continue to use USB.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionMode {
+    #[default]
+    Usb,
+    Wifi,
+}
+
+fn default_wifi_port() -> u16 {
+    47891
+}
+
 /// VDD-on (Extend) vs. VDD-off (Duplicate). See `Settings::topology`.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -95,10 +120,10 @@ pub enum TopologyMode {
 }
 
 fn default_bitrate() -> u32 {
-    50_000_000
+    25_000_000
 }
 fn default_fps() -> u32 {
-    120
+    60
 }
 fn default_codec() -> SettingsCodec {
     SettingsCodec::Hevc
@@ -159,6 +184,14 @@ impl DisplayResolution {
 }
 
 pub fn validate(s: &Settings) -> Result<(), String> {
+    if s.connection == ConnectionMode::Wifi {
+        if s.wifi_port == 0 {
+            return Err("Wi-Fi port must be between 1 and 65535".into());
+        }
+        if !(12..=128).contains(&s.wifi_password.len()) {
+            return Err("Set a Wi-Fi pairing password of 12–128 UTF-8 bytes".into());
+        }
+    }
     s.vdd_resolution.validate()
 }
 
@@ -237,7 +270,7 @@ pub fn settings_path() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("Penflow").join("settings.json")
+    base.join("Penflow Lab").join("settings.json")
 }
 
 /// Load settings from disk. Missing file or parse failure → defaults
@@ -375,6 +408,28 @@ pub type SharedSettings = Arc<RwLock<Settings>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_settings_keep_usb_and_use_balanced_defaults() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.connection, ConnectionMode::Usb);
+        assert_eq!(s.fps, 60);
+        assert_eq!(s.bitrate_bps, 25_000_000);
+        validate(&s).unwrap();
+    }
+
+    #[test]
+    fn wifi_requires_valid_pairing_settings() {
+        let mut s = Settings {
+            connection: ConnectionMode::Wifi,
+            ..Settings::default()
+        };
+        assert!(validate(&s).is_err());
+        s.wifi_password = "test-password-123".into();
+        validate(&s).unwrap();
+        s.wifi_port = 0;
+        assert!(validate(&s).is_err());
+    }
 
     #[test]
     fn default_vdd_resolution_is_valid() {

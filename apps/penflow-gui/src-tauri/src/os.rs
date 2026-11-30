@@ -22,13 +22,13 @@ mod imp {
     /// Subkey under HKCU that Windows scans on logon. Adding a value here
     /// makes the executable launch on every user sign-in.
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-    const VALUE_NAME: &str = "Penflow";
+    const VALUE_NAME: &str = "Penflow Lab";
 
     /// Name of the Task Scheduler task we create when "run as admin" is
     /// on. The task is configured with `/RL HIGHEST` so launching it
     /// runs Penflow elevated WITHOUT a UAC prompt — the prompt is
     /// charged once at task-creation time and never again.
-    const ADMIN_TASK_NAME: &str = "Penflow";
+    const ADMIN_TASK_NAME: &str = "Penflow Lab";
 
     /// `CREATE_NO_WINDOW` — same trick the adb transport uses. Without
     /// this every `schtasks` invocation pops a console flicker for a
