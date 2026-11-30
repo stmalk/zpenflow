@@ -591,7 +591,7 @@ impl Session {
         // across tasks.
         let (idr_tx, mut idr_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
 
-        let frame_pump = tokio::spawn(frame_pump(
+        let mut frame_pump = tokio::spawn(frame_pump(
             queue.clone(),
             writer.clone(),
             stats.clone(),
@@ -651,6 +651,10 @@ impl Session {
         };
         let read_result: Result<(), SessionError> = loop {
             tokio::select! {
+                _ = &mut frame_pump => {
+                    dispatch.abort();
+                    break Err(SessionError::Io(std::io::Error::other("video sender stopped; reconnect required")));
+                }
                 r = &mut dispatch => match r {
                     Ok(inner) => break inner,
                     Err(join_err) => {
@@ -674,15 +678,17 @@ impl Session {
             task.abort();
         }
         stop.notify_waiters();
-        let _ = tokio::time::timeout(Duration::from_millis(500), frame_pump).await;
-        let _ = tokio::time::timeout(Duration::from_millis(500), telemetry_pump).await;
+        // Abort rather than detach tasks blocked on a slow peer or writer lock.
+        frame_pump.abort();
+        telemetry_pump.abort();
 
         // 9. Send PC_GOODBYE so the Android side logs a clean shutdown.
-        {
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
             let mut w = writer.lock().await;
             let _ = write_frame(&mut *w, MSG_PC_GOODBYE, &[]).await;
             let _ = w.flush().await;
-        }
+        })
+        .await;
         let _ = engine.stop();
         // VddController's Drop runs Disable-PnpDevice via the elevated
         // helper after this scope exits. Windows clears the extend
@@ -920,6 +926,8 @@ async fn frame_pump(
     motion_idr_min_interval: Duration,
 ) {
     let mut last_motion_idr = Instant::now() - motion_idr_min_interval;
+    let mut last_overflow = 0;
+    let mut waiting_for_idr = false;
     loop {
         let q = queue.clone();
         let pop = tokio::task::spawn_blocking(move || q.pop_timeout(Duration::from_millis(200)));
@@ -932,6 +940,16 @@ async fn frame_pump(
                     Err(_) => return,
                 };
                 let is_keyframe = pkt.is_keyframe;
+                let overflow = queue.stats().dropped_overflow;
+                if overflow != last_overflow {
+                    last_overflow = overflow;
+                    waiting_for_idr = true;
+                    let _ = idr_tx.send(());
+                }
+                if waiting_for_idr {
+                    if !is_keyframe { continue; }
+                    waiting_for_idr = false;
+                }
                 let coded_len = pkt.bytes.len();
                 let encode_us = pkt.encode_us;
                 let mut flags = if is_keyframe { FRAME_FLAG_KEYFRAME } else { 0 };
@@ -947,12 +965,12 @@ async fn frame_pump(
                 };
                 let bytes = encode_frame(MSG_VIDEO_FRAME, &vf.encode());
                 let mut w = writer.lock().await;
-                if let Err(e) = w.write_all(&bytes).await {
-                    eprintln!("[frame_pump] write failed: {e}");
-                    return;
-                }
-                if let Err(e) = w.flush().await {
-                    eprintln!("[frame_pump] flush failed: {e}");
+                let write = tokio::time::timeout(Duration::from_secs(3), async {
+                    w.write_all(&bytes).await?;
+                    w.flush().await
+                }).await;
+                if !matches!(write, Ok(Ok(()))) {
+                    eprintln!("[frame_pump] write failed or stalled; ending session");
                     return;
                 }
                 if let Some(threshold) = motion_idr_threshold_bytes {
