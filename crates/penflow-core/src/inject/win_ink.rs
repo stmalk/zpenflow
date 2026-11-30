@@ -495,6 +495,9 @@ impl InputInjector {
 
 impl Drop for InputInjector {
     fn drop(&mut self) {
+        // A network loss may omit the final pen-button release event.
+        // Release held keyboard/mouse bindings before destroying the session.
+        self.set_pen_profile(PenButtonProfile::default());
         unsafe {
             DestroySyntheticPointerDevice(self.touch_device);
             DestroySyntheticPointerDevice(self.pen_device);
@@ -844,8 +847,9 @@ mod tests {
     }
 
     /// Inject a single hover sample at (1, 1) and a one-finger touch at
-    /// (1, 1). Cursor blip is the same as the gate-3 probe, harmless.
+    /// (1, 1). Run explicitly in an idle, interactive desktop session.
     #[test]
+    #[ignore = "injects real pen/touch input; requires an idle interactive desktop and suitable permissions"]
     fn pen_and_touch_smoke() {
         let mut inj = match InputInjector::new() {
             Ok(i) => i,
